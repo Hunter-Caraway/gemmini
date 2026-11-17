@@ -12,7 +12,8 @@ import Util._
 
 // LdA
 
-class LoopMatmulLdAReq(val block_size: Int, val coreMaxAddrBits: Int, val iterator_bitwidth: Int, val max_addr: Int, val concurrent_loops: Int) extends Bundle {
+class LoopMatmulLdAReq(val block_size: Int, val coreMaxAddrBits: Int, val iterator_bitwidth: Int, val max_addr: Int, val concurrent_loops: Int, // changed: bank-split-fix, sparse loop A map
+                       val nm_on: Boolean = false) extends Bundle { // changed: bank-split-fix, nm_on adds the sparse loop fields (n:m builds only)
   val max_i = UInt(iterator_bitwidth.W)
   val max_k = UInt(iterator_bitwidth.W)
   val pad_i = UInt(log2Up(block_size).W)
@@ -23,13 +24,16 @@ class LoopMatmulLdAReq(val block_size: Int, val coreMaxAddrBits: Int, val iterat
   val addr_start = UInt(log2Up(max_addr).W)
   val loop_id = UInt(log2Up(concurrent_loops).W)
   val is_resadd = Bool()
+  val nm = if (nm_on) Some(Bool()) else None // changed: bank-split-fix, sparse loop: odd K tiles go to the O region, one tile per mvin
+  val o_start = if (nm_on) Some(UInt(log2Up(max_addr).W)) else None // changed: bank-split-fix, scratchpad row of the O region (odd K tiles)
 }
 
 class LoopMatmulLdA(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_addr: Int, input_w: Int,
-                    max_block_len: Int, concurrent_loops: Int, mvin_rs2_t: MvinRs2)
+                    max_block_len: Int, concurrent_loops: Int, mvin_rs2_t: MvinRs2, // changed: bank-split-fix, sparse loop A map
+                    nm_on: Boolean = false) // changed: bank-split-fix, sparse loop A map hardware is generated only on n:m builds
                    (implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
-    val req = Flipped(Decoupled(new LoopMatmulLdAReq(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, concurrent_loops)))
+    val req = Flipped(Decoupled(new LoopMatmulLdAReq(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, concurrent_loops, nm_on))) // changed: bank-split-fix, nm_on
     val cmd = Decoupled(Output(new RoCCCommand))
     val i = Output(UInt(iterator_bitwidth.W))
     val k = Output(UInt(iterator_bitwidth.W))
@@ -44,7 +48,7 @@ class LoopMatmulLdA(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   import State._
   val state = RegInit(idle)
 
-  val req = Reg(new LoopMatmulLdAReq(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, concurrent_loops))
+  val req = Reg(new LoopMatmulLdAReq(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, concurrent_loops, nm_on)) // changed: bank-split-fix, nm_on
 
   val i = Reg(UInt(iterator_bitwidth.W))
   val k = Reg(UInt(iterator_bitwidth.W))
@@ -59,13 +63,18 @@ class LoopMatmulLdA(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   val col_pad = Mux(req.transpose, req.pad_i, req.pad_k)
 
   val max_col_dim = Mux(req.transpose, req.max_i, req.max_k)
-  val max_blocks = Mux(max_col_dim <= max_block_len.U, max_col_dim, max_block_len.U)
+  val max_blocks_dense = Mux(max_col_dim <= max_block_len.U, max_col_dim, max_block_len.U) // changed: bank-split-fix, named so a sparse loop can override it
+  // changed: bank-split-fix, the two K tiles of a pair go to different banks, so a sparse loop mvins one tile at a time
+  val max_blocks = req.nm.map(n => Mux(n, 1.U, max_blocks_dense)).getOrElse(max_blocks_dense) // changed: bank-split-fix, dense builds keep max_blocks_dense
 
   val sp_addr_start = req.addr_start
 
   val dram_offset = (row_iterator * req.dram_stride + col_iterator) * block_size.U * (input_w/8).U
   val dram_addr = req.dram_addr + LoopMatmul.castDramOffset(dram_offset)
-  val sp_addr = sp_addr_start + (row_iterator * max_col_iterator + col_iterator) * block_size.U
+  val sp_addr_dense = sp_addr_start + (row_iterator * max_col_iterator + col_iterator) * block_size.U // changed: bank-split-fix, named so a sparse loop can override it
+  // changed: bank-split-fix, sparse loop A map (bank-split-fix-spec.md 2.1): tile (i, k) at E or O by k's parity, (i * max_k/2 + k/2) tiles in.
+  // changed: bank-split-fix, A is never transposed in a sparse loop (N7), so i and k are the row and column iterators.
+  val sp_addr = req.nm.map(n => Mux(n, Mux(k(0), req.o_start.get, sp_addr_start) + (i * (req.max_k >> 1) + (k >> 1)) * block_size.U, sp_addr_dense)).getOrElse(sp_addr_dense) // changed: bank-split-fix, dense builds keep sp_addr_dense
   val blocks = Mux(col_iterator + max_blocks <= max_col_iterator, max_blocks, max_col_iterator-col_iterator)
   val cols = (blocks * block_size.U) - Mux(col_iterator + blocks >= max_col_iterator, col_pad, 0.U)
   val rows = block_size.U - Mux(row_iterator === max_row_iterator-1.U, row_pad, 0.U)
@@ -448,12 +457,14 @@ class LoopMatmulExecuteReq(val block_size: Int, val coreMaxAddrBits: Int, val it
   val skip = Bool()
   val nm = if (nm_on) Some(Bool()) else None // changed: sparse-loop-fix, this loop is a sparse loop (LOOP_WS rs1[3])
   val max_k_b = if (nm_on) Some(UInt(iterator_bitwidth.W)) else None // changed: sparse-loop-fix, weight K tiles (max_k / 2); max_k stays the A tile count
+  val a_hi_off = if (nm_on) Some(UInt(log2Up(max_addr+1).W)) else None // changed: bank-split-fix, rows from a_lo (E region) to a_hi (O region), fixed per loop
+  val idx_start = if (nm_on) Some(UInt(log2Up(max_addr+1).W)) else None // changed: bank-split-fix, first index row; b_addr_end is B's end now, not the index region's start
 }
 
 class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_addr: Int, max_acc_addr: Int, concurrent_loops: Int,
                         preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
                         compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, // changed: sparse-loop-fix, sparse loop fields of ex
-                        nm_rows_per_tile: Int = 0) // changed: sparse-loop-fix, scratchpad rows per index tile, 0 on a dense build
+                        nm_rows_per_tile: Int = 0, nm_bank_rows: Int = 0) // changed: bank-split-fix, nm_bank_rows for the a_lo / a_hi bank assert; 0 on a dense build
                        (implicit p: Parameters) extends Module {
   val nm_on = nm_rows_per_tile > 0 // changed: sparse-loop-fix, sparse loop hardware is generated only on n:m builds
   val io = IO(new Bundle {
@@ -612,13 +623,17 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
 
     io.nm_first_load.get := want_load && first // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
 
-    // changed: sparse-loop-fix, a_lo is A tile (i, 2k) in Berkeley's layout with the original max_k; a_hi is the next tile, block_size rows on
-    val a_lo = req.a_addr_start + (i * req.max_k + Cat(k, 0.U(1.W))) * block_size.U // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
+    // changed: bank-split-fix, a_lo is A tile (i, 2k), tile i * max_k/2 + k of the E region; a_hi is tile (i, 2k+1), a_hi_off rows on in the
+    // changed: bank-split-fix, O region (bank-split-fix-spec.md 2.1), so the two operand streams read different banks
+    val a_lo = req.a_addr_start + (i * req.max_k_b.get + k) * block_size.U // changed: bank-split-fix, E region address of A tile (i, 2k)
+    val a_hi = a_lo + req.a_hi_off.get // changed: bank-split-fix, O region address of A tile (i, 2k+1)
+    val bank_bits = log2Ceil(nm_bank_rows) // changed: bank-split-fix, bank = scratchpad row / nm_bank_rows (LocalAddr sp_bank)
+    require(nm_bank_rows > 0 && isPow2(nm_bank_rows), "bank-split-fix: nm_bank_rows must be a power of two") // changed: bank-split-fix, elaboration-time check
     when (nm) { // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
       comp_cmd_rs1.local_addr := cast_to_sp_addr(comp_cmd_rs1.local_addr, a_lo) // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
       comp_cmd_rs2.num_rows := a_rows.asUInt // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
       comp_cmd_rs2.num_cols := block_size.U // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
-      comp_cmd_rs2.local_addr := cast_to_sp_addr(comp_cmd_rs2.local_addr, a_lo + block_size.U) // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
+      comp_cmd_rs2.local_addr := cast_to_sp_addr(comp_cmd_rs2.local_addr, a_hi) // changed: bank-split-fix, a_hi from the O region
     } // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
 
     // changed: sparse-loop-fix, Runs after the dense state update so that a LOAD keeps the FSM in `pre`
@@ -648,12 +663,15 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
         assert(!(out_is_load && (ahead +& n) > 4.U), "sparse-loop-fix: internal: loop finished with undelivered index tiles") // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
         assert(!(last_comp && (loaded =/= n_tiles || pre_cnt =/= n_tiles)), // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
           "sparse-loop-fix: internal: loop finished with undelivered index tiles") // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
+        // changed: bank-split-fix, BS3: the loop's own constants put a_lo and a_hi in different banks; software cannot break it (mutant M1 does)
+        assert(!(out_is_comp && (a_lo >> bank_bits) === (a_hi >> bank_bits)), // changed: bank-split-fix, BS3
+          "bank-split-fix: internal: a_lo and a_hi of a sparse loop compute are in the same scratchpad bank") // changed: bank-split-fix, BS3
       } // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
 
       when (io.req.fire) { // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
         loaded := 0.U // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
         pre_cnt := 0.U // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
-        ld_addr := io.req.bits.b_addr_end // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
+        ld_addr := io.req.bits.idx_start.get // changed: bank-split-fix, the index region no longer starts at b_addr_end
         open_pre := false.B // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
       } // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
     } // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
@@ -1148,10 +1166,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
 
   val max_all_addr = if(max_addr > max_acc_addr) max_addr else max_acc_addr 
   // Create inner modules
-  val ldA = Module(new LoopMatmulLdA(block_size, coreMaxAddrBits, iterator_bitwidth, max_all_addr, input_w, max_block_len, concurrent_loops, mvin_rs2_t))
+  val ldA = Module(new LoopMatmulLdA(block_size, coreMaxAddrBits, iterator_bitwidth, max_all_addr, input_w, max_block_len, concurrent_loops, mvin_rs2_t, nm_on)) // changed: bank-split-fix, nm_on: sparse loop A map
   val ldB = Module(new LoopMatmulLdB(block_size, coreMaxAddrBits, iterator_bitwidth, max_all_addr, input_w, max_block_len, concurrent_loops, mvin_rs2_t))
   val ldD = Module(new LoopMatmulLdD(block_size, coreMaxAddrBits, iterator_bitwidth, max_acc_addr, input_w, acc_w, max_block_len, max_block_len_acc, concurrent_loops, mvin_rs2_t))
-  val ex = Module(new LoopMatmulExecute(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, max_acc_addr, concurrent_loops, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t, nm_rows_per_tile)) // changed: sparse-loop-fix, nm_rows_per_tile
+  val ex = Module(new LoopMatmulExecute(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, max_acc_addr, concurrent_loops, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t, nm_rows_per_tile, nm_bank_rows)) // changed: sparse-loop-fix, nm_rows_per_tile; bank-split-fix, nm_bank_rows
   val stC = Module(new LoopMatmulStC(block_size, coreMaxAddrBits, iterator_bitwidth, max_acc_addr, input_w, acc_w, max_block_len, concurrent_loops, mvout_rs2_t))
   val stC_spad = Module(new LoopMatmulStCSpad(block_size, iterator_bitwidth, max_addr, max_acc_addr, input_w, acc_w, 1, concurrent_loops, mvout_spad_rs1_t, mvout_rs2_t))
   // changed: sparse-loop-fix, index tile mvins of a sparse loop, n:m builds only
@@ -1370,7 +1388,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
           assert(!l.max_k(0) && l.pad_k === 0.U, // changed: sparse-loop-fix, sparse loop config decode is new
             "sparse-loop-fix: sparse loop needs an even K tile count and pad_K == 0 (K %% 2*DIM)") // changed: sparse-loop-fix, sparse loop config decode is new
           assert((a_rows +& b_rows +& idx_rows) <= (max_addr / concurrent_loops).U && idx_rows <= nm_bank_rows.U, // changed: sparse-loop-fix, sparse loop config decode is new
-            "sparse-loop-fix: A, B and index regions do not fit in the loop's scratchpad half (or index region exceeds one bank)") // changed: sparse-loop-fix, sparse loop config decode is new
+            "sparse-loop-fix: A, B and index regions do not fit in the loop's scratchpad half (or index region exceeds one bank); bank-split-fix: even and odd A K tiles need one bank each") // changed: bank-split-fix, N9 text (spec Q6); the A map's per-bank rules follow from this bound (see nm_o_off)
         } // changed: sparse-loop-fix, sparse loop config decode is new
       } // changed: sparse-loop-fix, sparse loop config decode is new
     } // changed: sparse-loop-fix, sparse loop config decode is new
@@ -1531,15 +1549,34 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     def b_addr_end(l: LoopMatmulState) = Mux(l.b_ex_spad_id === 0.U, l.b_addr_end, (l.b_ex_spad_id) * (max_addr / concurrent_loops).U) // changed: sparse-loop-fix, sparse loop wiring is new
     def b_addr_end_eff(l: LoopMatmulState) = (b_addr_end(l) - idx_rows(l))(log2Up(max_addr+1)-1, 0) // changed: sparse-loop-fix, sparse loop wiring is new
 
+    // changed: bank-split-fix, sparse loop A map (bank-split-fix-spec.md 2.1), rows from the loop's A base (bank aligned: a half starts a bank):
+    // changed: bank-split-fix, E = even K tiles (a_lo) at [0, ea), O = odd K tiles (a_hi) at [o_off, o_off + ea), B at [b_off, b_off + bsz),
+    // changed: bank-split-fix, index rows at the top of the half as before. B placement "straddle" (spec Q4) is the pair nm_b_off / nm_o_off;
+    // changed: bank-split-fix, under N9 (A + B + idx <= 2 banks, idx < bsz) it gives ea <= 1 bank, O in the second bank, no overlap.
+    // changed: bank-split-fix, Another placement ("with a_lo": b_off = ea, o_off = S; "with a_hi": b_off = S + ea, o_off = S) needs its own N9 rule.
+    val bank = nm_bank_rows.U // changed: bank-split-fix, S, rows per bank
+    val sp_w = log2Up(max_addr+1) // changed: bank-split-fix, scratchpad row address width
+    def a_base(l: LoopMatmulState) = Mux(l.a_ex_spad_id === 0.U, l.a_addr_start, (l.a_ex_spad_id - 1.U) * (max_addr / concurrent_loops).U) // changed: bank-split-fix, as LdA's addr_start
+    def nm_ea(l: LoopMatmulState) = (l.max_i * (l.max_k >> 1) * block_size.U)(sp_w-1, 0) // changed: bank-split-fix, rows of E (and of O)
+    def nm_bsz(l: LoopMatmulState) = ((l.max_k >> 1) * l.max_j * block_size.U)(sp_w-1, 0) // changed: bank-split-fix, rows of B
+    def nm_b_off(l: LoopMatmulState) = nm_ea(l) // changed: bank-split-fix, "straddle": B right after E, may cross into the second bank
+    def nm_o_off(l: LoopMatmulState) = { val b_end = nm_b_off(l) +& nm_bsz(l); Mux(b_end > bank, b_end, bank) } // changed: bank-split-fix, O after B, never below the second bank
+    def nm_b_end(l: LoopMatmulState) = (a_base(l) + nm_b_off(l) + nm_bsz(l))(sp_w-1, 0) // changed: bank-split-fix, B's end, from which LdB and ex take B's start
+
     when (loop_requesting_ldB.nm.get) { // changed: sparse-loop-fix, sparse loop wiring is new
       ldB.io.req.bits.max_k := loop_requesting_ldB.max_k >> 1 // changed: sparse-loop-fix, sparse loop wiring is new
-      ldB.io.req.bits.addr_end := b_addr_end_eff(loop_requesting_ldB) // changed: sparse-loop-fix, sparse loop wiring is new
+      ldB.io.req.bits.addr_end := nm_b_end(loop_requesting_ldB) // changed: bank-split-fix, B after E (was: below the index region)
     } // changed: sparse-loop-fix, sparse loop wiring is new
+
+    ldA.io.req.bits.nm.get := loop_requesting_ldA.nm.get // changed: bank-split-fix, sparse loop A map in LdA
+    ldA.io.req.bits.o_start.get := ldA.io.req.bits.addr_start + nm_o_off(loop_requesting_ldA) // changed: bank-split-fix, O region start
 
     ex.io.req.bits.nm.get := loop_requesting_ex.nm.get // changed: sparse-loop-fix, sparse loop wiring is new
     ex.io.req.bits.max_k_b.get := loop_requesting_ex.max_k >> 1 // changed: sparse-loop-fix, sparse loop wiring is new
+    ex.io.req.bits.a_hi_off.get := nm_o_off(loop_requesting_ex) // changed: bank-split-fix, a_hi = a_lo + o_off
+    ex.io.req.bits.idx_start.get := b_addr_end_eff(loop_requesting_ex) // changed: bank-split-fix, first index row (unchanged place)
     when (loop_requesting_ex.nm.get) { // changed: sparse-loop-fix, sparse loop wiring is new
-      ex.io.req.bits.b_addr_end := b_addr_end_eff(loop_requesting_ex) // changed: sparse-loop-fix, sparse loop wiring is new
+      ex.io.req.bits.b_addr_end := nm_b_end(loop_requesting_ex) // changed: bank-split-fix, B after E (was: below the index region)
     } // changed: sparse-loop-fix, sparse loop wiring is new
     // changed: sparse-loop-fix, ex reads LdIdx's progress, so LdIdx must have taken the loop first (always true for a dense loop)
     when (!loop_requesting_ex.ldidx_started.get) { // changed: sparse-loop-fix, sparse loop wiring is new
