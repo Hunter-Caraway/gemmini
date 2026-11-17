@@ -28,6 +28,13 @@ class GemminiNM48RocketConfig extends Config(
   new chipyard.config.WithSystemBusWidth(128) ++
   new chipyard.config.AbstractConfig)
 
+// changed: nm816-config, same thing but 8:16
+class GemminiNM816RocketConfig extends Config( // changed: nm816-config, 8:16 n:m chip
+  new gemmini.NMSparseGemminiConfig(gemmini.GemminiConfigs.nm816SparseConfig) ++ // changed: nm816-config
+  new freechips.rocketchip.rocket.WithNHugeCores(1) ++ // changed: nm816-config
+  new chipyard.config.WithSystemBusWidth(128) ++ // changed: nm816-config
+  new chipyard.config.AbstractConfig) // changed: nm816-config
+
 class FPGemminiRocketConfig extends Config(
   new gemmini.GemminiFP32DefaultConfig ++                         // use FP32Gemmini systolic array GEMM accelerator
   new freechips.rocketchip.rocket.WithNHugeCores(1) ++

@@ -244,6 +244,7 @@ object GemminiConfigs {
   // changed: default config plus n:m sparse weight stationary support (2:4)
   val nmSparseConfig = defaultConfig.copy(nm_sparsity = Some((2, 4)))
   val nm48SparseConfig = defaultConfig.copy(nm_sparsity = Some((4, 8)))
+  val nm816SparseConfig = defaultConfig.copy(nm_sparsity = Some((8, 16))) // changed: nm816-config, 8:16 (index row DIM*4 = 64 bits, at the 64 bit limit)
 
   val leanConfig = defaultConfig.copy(dataflow=Dataflow.WS, max_in_flight_mem_reqs = 64, acc_read_full_width = false, ex_read_from_acc = false, ex_write_to_spad = false, hardcode_d_to_garbage_addr = true)
 
