@@ -458,7 +458,7 @@ class LoopMatmulExecuteReq(val block_size: Int, val coreMaxAddrBits: Int, val it
   val nm = if (nm_on) Some(Bool()) else None // changed: sparse-loop-fix, this loop is a sparse loop (LOOP_WS rs1[3])
   val max_k_b = if (nm_on) Some(UInt(iterator_bitwidth.W)) else None // changed: sparse-loop-fix, weight K tiles (max_k / 2); max_k stays the A tile count
   val a_hi_off = if (nm_on) Some(UInt(log2Up(max_addr+1).W)) else None // changed: bank-split-fix, rows from a_lo (E region) to a_hi (O region), fixed per loop
-  val idx_start = if (nm_on) Some(UInt(log2Up(max_addr+1).W)) else None // changed: bank-split-fix, first index row; b_addr_end is B's end now, not the index region's start
+  val idx_start = if (nm_on) Some(UInt(log2Up(max_addr+1).W)) else None // changed: bank-split-fix, first index row; in a sparse loop b_addr_end is B's end, which is below O
 }
 
 class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_addr: Int, max_acc_addr: Int, concurrent_loops: Int,
@@ -671,7 +671,7 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
       when (io.req.fire) { // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
         loaded := 0.U // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
         pre_cnt := 0.U // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
-        ld_addr := io.req.bits.idx_start.get // changed: bank-split-fix, the index region no longer starts at b_addr_end
+        ld_addr := io.req.bits.idx_start.get // changed: bank-split-fix, b_addr_end is B's end in a sparse loop, so the index start comes separately
         open_pre := false.B // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
       } // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
     } // changed: sparse-loop-fix, sparse side of ex is new: sparse operands and index LOADs
@@ -1565,7 +1565,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
 
     when (loop_requesting_ldB.nm.get) { // changed: sparse-loop-fix, sparse loop wiring is new
       ldB.io.req.bits.max_k := loop_requesting_ldB.max_k >> 1 // changed: sparse-loop-fix, sparse loop wiring is new
-      ldB.io.req.bits.addr_end := nm_b_end(loop_requesting_ldB) // changed: bank-split-fix, B after E (was: below the index region)
+      ldB.io.req.bits.addr_end := nm_b_end(loop_requesting_ldB) // changed: bank-split-fix, B right after E (straddle placement)
     } // changed: sparse-loop-fix, sparse loop wiring is new
 
     ldA.io.req.bits.nm.get := loop_requesting_ldA.nm.get // changed: bank-split-fix, sparse loop A map in LdA
@@ -1574,9 +1574,9 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     ex.io.req.bits.nm.get := loop_requesting_ex.nm.get // changed: sparse-loop-fix, sparse loop wiring is new
     ex.io.req.bits.max_k_b.get := loop_requesting_ex.max_k >> 1 // changed: sparse-loop-fix, sparse loop wiring is new
     ex.io.req.bits.a_hi_off.get := nm_o_off(loop_requesting_ex) // changed: bank-split-fix, a_hi = a_lo + o_off
-    ex.io.req.bits.idx_start.get := b_addr_end_eff(loop_requesting_ex) // changed: bank-split-fix, first index row (unchanged place)
+    ex.io.req.bits.idx_start.get := b_addr_end_eff(loop_requesting_ex) // changed: bank-split-fix, first index row, top of the half as in sparse-loop-fix
     when (loop_requesting_ex.nm.get) { // changed: sparse-loop-fix, sparse loop wiring is new
-      ex.io.req.bits.b_addr_end := nm_b_end(loop_requesting_ex) // changed: bank-split-fix, B after E (was: below the index region)
+      ex.io.req.bits.b_addr_end := nm_b_end(loop_requesting_ex) // changed: bank-split-fix, B right after E (straddle placement)
     } // changed: sparse-loop-fix, sparse loop wiring is new
     // changed: sparse-loop-fix, ex reads LdIdx's progress, so LdIdx must have taken the loop first (always true for a dense loop)
     when (!loop_requesting_ex.ldidx_started.get) { // changed: sparse-loop-fix, sparse loop wiring is new
